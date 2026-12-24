@@ -1,0 +1,41 @@
+# HostGuard rules - file drop (supports categories C/D)
+# falco: >=0.36 (syscall source)
+# fields: evt.type evt.rawres evt.is_open_write fd.name proc.name proc.pname evt.arg.mode
+# os: all Linux
+# false positives: deploy tools writing to web roots; allowlist by process/file_path.
+# tests: rules/tests/rule_test_cases.yaml (F-DROP-*)
+
+- list: hg_web_server_procs
+  items: [nginx, apache2, httpd, php-fpm, php-fpm7.4, php-fpm8.1, php-fpm8.2, lighttpd, java, gunicorn, uwsgi, caddy, php]
+
+- macro: hg_web_root
+  condition: (fd.name startswith /var/www/ or fd.name startswith /usr/share/nginx/html/ or fd.name startswith /srv/www/)
+
+- rule: HostGuard - Web Root Script Written By Web Service
+  desc: A web server process wrote a script file into the web root (possible WebShell drop).
+  condition: >
+    evt.type in (open, openat, openat2) and evt.is_open_write=true and evt.rawres>=0
+    and hg_web_root
+    and proc.name in (hg_web_server_procs)
+    and (fd.name endswith .php or fd.name endswith .jsp or fd.name endswith .jspx or fd.name endswith .asp or fd.name endswith .aspx or fd.name endswith .phtml)
+  output: >
+    Web service wrote script into web root - suspected WebShell drop (user=%user.name process=%proc.name
+    pid=%proc.pid parent=%proc.pname file=%fd.name cmdline=%proc.cmdline)
+  priority: ERROR
+  tags: [hostguard, hostguard.category=webshell, mitre_persistence, T1505.003]
+
+- rule: HostGuard - Executable Permission Set In Temp Directory
+  desc: chmod adding execute permission on a file in /tmp, /var/tmp or /dev/shm.
+  condition: >
+    evt.type in (chmod, fchmodat) and evt.rawres=0
+    and (evt.arg.filename startswith /tmp/ or evt.arg.filename startswith /var/tmp/ or evt.arg.filename startswith /dev/shm/)
+    and (evt.arg.mode contains S_IXUSR or evt.arg.mode contains S_IXGRP or evt.arg.mode contains S_IXOTH)
+    and not proc.name in (dpkg, rpm, apt, yum, dnf, go, make, gcc, cc, ld, apt-key, needrestart, mktemp)
+    and not proc.pname in (apt, apt-get, dpkg, needrestart, unattended-upgr)
+    and not proc.pname = apt-key
+    and not (proc.name = snap-confine and evt.arg.filename startswith /tmp/snap-private-tmp/)
+  output: >
+    Execute permission set on temp file (user=%user.name process=%proc.name pid=%proc.pid parent=%proc.pname
+    file=%evt.arg.filename mode=%evt.arg.mode cmdline=%proc.cmdline)
+  priority: INFO
+  tags: [hostguard, hostguard.category=malicious_script, mitre_defense_evasion, T1222]

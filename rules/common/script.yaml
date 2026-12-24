@@ -1,0 +1,72 @@
+# HostGuard rules - Category B: malicious script execution
+# falco: >=0.36 (syscall source)
+# fields: evt.type evt.rawres proc.name proc.pname proc.cmdline proc.args proc.exepath proc.aname
+# os: all Linux
+# false positives: installers/CI jobs running scripts from /tmp; allowlist by parent_process or cmdline.
+# tests: rules/tests/rule_test_cases.yaml (B-*)
+
+- list: hg_script_interpreters
+  items: [bash, sh, dash, zsh, ksh, python, python2, python3, perl, php, ruby, node]
+
+- macro: hg_tmp_path_in_args
+  condition: >
+    (proc.args startswith "/tmp/" or proc.args startswith "/var/tmp/" or proc.args startswith "/dev/shm/")
+
+- rule: HostGuard - Interpreter Executed Script From Temp Directory
+  desc: >
+    A script interpreter executed a script file located in /tmp, /var/tmp or /dev/shm.
+    Extension alone is not used; the path argument must reside in a temp directory.
+  condition: >
+    evt.type in (execve, execveat) and evt.rawres=0
+    and proc.name in (hg_script_interpreters)
+    and hg_tmp_path_in_args
+    and not proc.pname in (apt, apt-get, dpkg, yum, dnf, rpm, unattended-upgr, packagekitd)
+  output: >
+    Interpreter executed script from temp directory (user=%user.name uid=%user.uid process=%proc.name
+    pid=%proc.pid ppid=%proc.ppid parent=%proc.pname exe=%proc.exepath cmdline=%proc.cmdline)
+  priority: WARNING
+  tags: [hostguard, hostguard.category=malicious_script, mitre_execution, T1059]
+
+- rule: HostGuard - Download Piped To Interpreter
+  desc: >
+    A shell was started whose command line downloads content and pipes it directly into an
+    interpreter (curl ... | sh, wget -O- ... | python). curl/wget alone are not alerted.
+  condition: >
+    evt.type in (execve, execveat) and evt.rawres=0
+    and proc.name in (bash, sh, dash, zsh)
+    and (proc.cmdline contains "curl " or proc.cmdline contains "wget ")
+    and (proc.cmdline contains "| sh" or proc.cmdline contains "|sh" or proc.cmdline contains "| bash"
+         or proc.cmdline contains "|bash" or proc.cmdline contains "| python" or proc.cmdline contains "|python"
+         or proc.cmdline contains "| perl" or proc.cmdline contains "|perl")
+  output: >
+    Download piped to interpreter (user=%user.name uid=%user.uid process=%proc.name
+    pid=%proc.pid ppid=%proc.ppid parent=%proc.pname cmdline=%proc.cmdline)
+  priority: WARNING
+  tags: [hostguard, hostguard.category=malicious_script, mitre_execution, T1105]
+
+- rule: HostGuard - Interpreter Encoded Dynamic Execution
+  desc: >
+    An interpreter evaluated base64-decoded content inline (python -c exec(base64...), echo ..|base64 -d|sh).
+    Requires both decoding and execution primitives.
+  condition: >
+    evt.type in (execve, execveat) and evt.rawres=0
+    and proc.name in (hg_script_interpreters)
+    and (proc.cmdline contains "base64 -d" or proc.cmdline contains "base64 --decode" or proc.cmdline contains "b64decode" or proc.cmdline contains "decode_base64" or proc.cmdline contains "base64_decode")
+    and (proc.cmdline contains "exec" or proc.cmdline contains "eval" or proc.cmdline contains "| sh" or proc.cmdline contains "|sh" or proc.cmdline contains "| bash" or proc.cmdline contains "|bash" or proc.cmdline contains "system(")
+  output: >
+    Interpreter executed encoded payload (user=%user.name uid=%user.uid process=%proc.name
+    pid=%proc.pid ppid=%proc.ppid parent=%proc.pname cmdline=%proc.cmdline)
+  priority: WARNING
+  tags: [hostguard, hostguard.category=malicious_script, mitre_defense_evasion, T1027]
+
+- rule: HostGuard - Script From Hidden Directory Executed
+  desc: An interpreter executed a script under a hidden directory in a user home or temp path.
+  condition: >
+    evt.type in (execve, execveat) and evt.rawres=0
+    and proc.name in (hg_script_interpreters)
+    and (proc.args contains "/tmp/." or proc.args contains "/dev/shm/." or proc.args contains "/var/tmp/.")
+  output: >
+    Script from hidden directory executed (user=%user.name uid=%user.uid process=%proc.name
+    pid=%proc.pid ppid=%proc.ppid parent=%proc.pname cmdline=%proc.cmdline)
+  priority: WARNING
+  tags: [hostguard, hostguard.category=malicious_script, mitre_defense_evasion, T1564]

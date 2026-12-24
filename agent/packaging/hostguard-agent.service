@@ -1,0 +1,35 @@
+[Unit]
+Description=HostGuard HIDS Agent
+After=network-online.target falco.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/opt/hostguard/bin/hostguard-agent -config /etc/hostguard/agent.yaml
+Restart=always
+RestartSec=5
+User=root
+LimitNOFILE=65536
+MemoryMax=256M
+CPUQuota=20%
+NoNewPrivileges=true
+ProtectHome=read-only
+PrivateTmp=false
+ReadWritePaths=/etc/hostguard /var/lib/hostguard /var/log/hostguard /etc/falco
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

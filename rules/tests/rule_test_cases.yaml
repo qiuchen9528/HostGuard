@@ -1,0 +1,194 @@
+# HostGuard rule test cases. Executed by deploy/scripts/rule_e2e.sh against a live Falco.
+# expect: true = rule must fire, false = rule must NOT fire.
+# Commands are harmless simulations (loopback only, temp files, no persistence left behind).
+
+- id: A-1
+  rule: HostGuard - Shell Dev TCP Redirection
+  expect: true
+  setup: "python3 -c 'import socket;s=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1);s.bind((\"127.0.0.1\",47000));s.listen(1);s.settimeout(8);c,_=s.accept();c.close();s.close()' >/dev/null 2>&1 & sleep 1"
+  cmd: "bash -c 'exec 3<>/dev/tcp/127.0.0.1/47000; true'"
+- id: A-1N
+  rule: HostGuard - Shell Dev TCP Redirection
+  expect: false
+  cmd: "bash -c 'echo hello >/dev/null'"
+- id: A-1N2
+  rule: HostGuard - Shell Dev TCP Redirection
+  expect: false
+  cmd: "bash -c 'echo see /dev/tcp/ docs >/dev/null'"
+- id: A-1N3
+  rule: HostGuard - Shell Dev TCP Redirection
+  expect: false
+  cmd: "bash -c cat > /tmp/x.txt <<'EOF'\nexec 3<>/dev/tcp/127.0.0.1/1\nEOF"
+- id: A-1N4
+  rule: HostGuard - Shell Dev TCP Redirection
+  expect: false
+  cmd: "bash -c 'exec 3<>/dev/tcp/127.0.0.1/1 2>/dev/null; true'"
+- id: A-2
+  rule: HostGuard - Interpreter Reverse Shell Pattern
+  expect: true
+  cmd: "python3 -c 'import socket,subprocess;socket.socket'"
+- id: A-2N
+  rule: HostGuard - Interpreter Reverse Shell Pattern
+  expect: false
+  cmd: "python3 -c 'print(1)'"
+- id: A-3
+  rule: HostGuard - Shell Stdio Redirected To Network
+  expect: true
+  setup: "python3 -c 'import socket;s=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1);s.bind((\"127.0.0.1\",47001));s.listen(1);s.settimeout(8);c,_=s.accept();c.close();s.close()' >/dev/null 2>&1 & sleep 1"
+  cmd: "bash -c 'exec 1<>/dev/tcp/127.0.0.1/47001; true'"
+- id: B-1
+  rule: HostGuard - Interpreter Executed Script From Temp Directory
+  expect: true
+  setup: "printf 'true\\n' > /tmp/hg_test_script.sh"
+  cmd: "sh /tmp/hg_test_script.sh"
+  cleanup: "rm -f /tmp/hg_test_script.sh"
+- id: B-1N
+  rule: HostGuard - Interpreter Executed Script From Temp Directory
+  expect: false
+  setup: "mkdir -p /var/lib/hg_test && printf 'true\\n' > /var/lib/hg_test/ok.sh"
+  cmd: "sh /var/lib/hg_test/ok.sh"
+  cleanup: "rm -rf /var/lib/hg_test"
+- id: B-2
+  rule: HostGuard - Interpreter Encoded Dynamic Execution
+  expect: true
+  cmd: "bash -c 'echo dHJ1ZQo= | base64 -d | sh'"
+- id: B-2N
+  rule: HostGuard - Interpreter Encoded Dynamic Execution
+  expect: false
+  cmd: "bash -c 'echo aGVsbG8K | base64 -d >/dev/null'"
+- id: C-1
+  rule: HostGuard - ELF Executed From Temp Directory
+  expect: true
+  setup: "cp /bin/true /tmp/hg_test_elf"
+  cmd: "/tmp/hg_test_elf"
+  cleanup: "rm -f /tmp/hg_test_elf"
+- id: C-1N
+  rule: HostGuard - ELF Executed From Temp Directory
+  expect: false
+  cmd: "/bin/true"
+- id: C-2
+  rule: HostGuard - Process Name Masquerading
+  expect: true
+  setup: "cp /bin/sleep /tmp/sshd"
+  cmd: "/tmp/sshd 0"
+  cleanup: "rm -f /tmp/sshd"
+- id: E-1
+  rule: HostGuard - Persistence File Modified
+  expect: true
+  cmd: "sh -c 'echo \"# hg test\" > /etc/cron.d/hg_test'"
+  cleanup: "rm -f /etc/cron.d/hg_test"
+- id: E-1N
+  rule: HostGuard - Persistence File Modified
+  expect: false
+  cmd: "sh -c 'cat /etc/crontab >/dev/null'"
+- id: N-1
+  rule: HostGuard - Network Tool Executed
+  expect: true
+  cmd: "sh -c 'command -v nc >/dev/null && nc -h >/dev/null 2>&1; true'"
+  requires: nc
+- id: I-1
+  rule: HostGuard - Sensitive Credential File Read
+  expect: true
+  cmd: "sh -c 'cat /etc/shadow >/dev/null'"
+- id: I-1N
+  rule: HostGuard - Sensitive Credential File Read
+  expect: false
+  cmd: "sh -c 'cat /etc/passwd >/dev/null'"
+- id: I-1P
+  rule: HostGuard - Sensitive Credential File Read
+  expect: true
+  requires: perl
+  cmd: "perl -e 'open(F,\"</etc/shadow\"); close(F)'"
+- id: I-1P2
+  rule: HostGuard - Sensitive Credential File Read
+  expect: true
+  requires: perl
+  cmd: "bash -c 'exec -a man-db.postinst perl -e \"open(F,q{</etc/shadow}); close(F)\"'"
+- id: I-2
+  rule: HostGuard - SSH Private Key Read By Unexpected Process
+  expect: true
+  setup: "mkdir -p /tmp/hg_home/.ssh && echo key > /tmp/hg_home/.ssh/id_hgtest"
+  cmd: "cat /tmp/hg_home/.ssh/id_hgtest"
+  cleanup: "rm -rf /tmp/hg_home"
+- id: I-2N
+  rule: HostGuard - SSH Private Key Read By Unexpected Process
+  expect: false
+  setup: "mkdir -p /tmp/hg_home/.ssh && echo key > /tmp/hg_home/.ssh/id_hgtest.pub"
+  cmd: "cat /tmp/hg_home/.ssh/id_hgtest.pub"
+  cleanup: "rm -rf /tmp/hg_home"
+- id: I-3
+  rule: HostGuard - System Binary Modified
+  expect: true
+  cmd: "sh -c 'echo > /usr/local/bin/hg_test_bin'"
+  cleanup: "rm -f /usr/local/bin/hg_test_bin"
+- id: I-4
+  rule: HostGuard - Log File Cleared Or Deleted
+  expect: true
+  setup: "echo x > /var/log/hg_test.log"
+  cmd: "sh -c ': > /var/log/hg_test.log'"
+  cleanup: "rm -f /var/log/hg_test.log"
+- id: I-5
+  rule: HostGuard - Shell History Tampering
+  expect: true
+  setup: "echo x > /tmp/.hg_test_history"
+  cmd: "rm -f /tmp/.hg_test_history"
+- id: I-6
+  rule: HostGuard - Setuid Bit Set On File
+  expect: true
+  setup: "cp /bin/true /tmp/hg_suid"
+  cmd: "chmod u+s /tmp/hg_suid"
+  cleanup: "rm -f /tmp/hg_suid"
+- id: I-6N
+  rule: HostGuard - Setuid Bit Set On File
+  expect: false
+  setup: "cp /bin/true /tmp/hg_nosuid"
+  cmd: "chmod 755 /tmp/hg_nosuid"
+  cleanup: "rm -f /tmp/hg_nosuid"
+- id: I-7
+  rule: HostGuard - Timestomp File Timestamps
+  expect: true
+  setup: "touch /etc/hg_ts_test"
+  cmd: "touch -r /etc/hostname /etc/hg_ts_test"
+  cleanup: "rm -f /etc/hg_ts_test"
+- id: I-8
+  rule: HostGuard - Account Database Modified
+  expect: true
+  cmd: "python3 -c 'open(\"/etc/passwd\",\"a\").close()'"
+- id: I-8N
+  rule: HostGuard - Account Database Modified
+  expect: false
+  cmd: "python3 -c 'open(\"/etc/passwd\").read()'"
+- id: I-9
+  rule: HostGuard - User Account Created Or Elevated
+  expect: true
+  cmd: "useradd --help"
+- id: I-10
+  rule: HostGuard - System Binary Renamed Or Deleted
+  expect: true
+  setup: "touch /usr/bin/hg_test_rm"
+  cmd: "rm -f /usr/bin/hg_test_rm"
+- id: I-10N
+  rule: HostGuard - System Binary Renamed Or Deleted
+  expect: false
+  setup: "touch /tmp/hg_test_rm"
+  cmd: "rm -f /tmp/hg_test_rm"
+- id: I-11
+  rule: HostGuard - Ptrace Process Injection
+  expect: true
+  cmd: "python3 -c 'import ctypes,subprocess,time;p=subprocess.Popen([\"sleep\",\"5\"]);time.sleep(0.3);l=ctypes.CDLL(None);l.ptrace(16,p.pid,0,0);time.sleep(0.3);l.ptrace(17,p.pid,0,0);p.kill()'"
+- id: I-12
+  rule: HostGuard - Security Service Disabled
+  expect: true
+  cmd: "systemctl stop hostguard-e2e-nonexistent.service"
+- id: I-12N
+  rule: HostGuard - Security Service Disabled
+  expect: false
+  cmd: "systemctl status falco"
+- id: I-13
+  rule: HostGuard - Fileless Execution From Memfd
+  expect: true
+  cmd: "/usr/bin/python3 -c 'import os;fd=os.memfd_create(\"hgtest\");os.write(fd,open(\"/bin/true\",\"rb\").read());os.execv(\"/proc/self/fd/%d\"%fd,[\"hgtest\"])'"
+- id: P-1N
+  rule: HostGuard - Non Root Process Gained Root Via Setuid
+  expect: false
+  cmd: "bash -c 'psql --version >/dev/null 2>&1; echo -p'"

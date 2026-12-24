@@ -1,0 +1,293 @@
+# HostGuard rules - intrusion / tampering / credential access / defense evasion
+# Reference: falco default rules, wazuh FIM + rootcheck, velociraptor linux artifacts.
+# falco: >=0.36 (syscall source)
+# fields: evt.type evt.rawres evt.is_open_read evt.is_open_write fd.name evt.arg.* proc.name proc.pname proc.cmdline proc.exepath user.uid
+# os: all Linux
+# false positives: package managers / config management are excluded via hg_pkg_mgmt (extend in exceptions/baseline.yaml).
+# tests: rules/tests/rule_test_cases.yaml (I-*)
+
+- list: hg_shadow_readers
+  items: [sshd, sudo, su, login, passwd, chpasswd, unix_chkpwd, systemd, systemd-logind, gdm-session-wor, lightdm, polkitd, accounts-daemon, cron, crond, useradd, usermod, userdel, groupadd, chage, pwck, nscd, sssd, vipw, newusers, chsh, chfn, gpasswd, atd, pkexec, runuser, pg_isready]
+
+- list: hg_account_tools
+  items: [useradd, usermod, userdel, groupadd, groupmod, passwd, chpasswd, vipw, vigr, adduser, deluser, newusers, chage, gpasswd, chsh, chfn, systemd-sysusers]
+
+- list: hg_kmod_loaders
+  items: [modprobe, kmod, insmod, systemd-modules, systemd-udevd, dkms]
+
+- list: hg_debuggers
+  items: [gdb, strace, ltrace, lldb, perf, valgrind, crash]
+
+- macro: hg_sys_bin_path
+  condition: >
+    (fd.name startswith /bin/ or fd.name startswith /sbin/ or fd.name startswith /usr/bin/
+     or fd.name startswith /usr/sbin/ or fd.name startswith /usr/local/bin/ or fd.name startswith /usr/local/sbin/
+     or fd.name startswith /lib/modules/)
+
+- macro: hg_open_write
+  condition: (evt.type in (open, openat, openat2) and evt.is_open_write=true and evt.rawres>=0)
+
+- macro: hg_open_read
+  condition: (evt.type in (open, openat, openat2) and evt.is_open_read=true and evt.rawres>=0)
+
+# Docker image unpack/initialization can execute files through an overlay2 layer
+# path. Keep this exception constrained to dockerd's synthetic exe process and
+# the known overlay2 diff command shape; ordinary dockerd activity remains alertable.
+- macro: hg_docker_overlay_unpack
+  condition: >
+    proc.name = exe and proc.pname = dockerd
+    and proc.cmdline startswith "exe / /var/lib/docker/overlay2/"
+    and proc.cmdline contains "/diff"
+
+# 2026-12-17 hostguard: FP reduction from 7-day alert review.
+# package-manager helpers legitimately read credential files / debconf.
+- list: hg_pkg_helpers
+  items: [needrestart, dpkg-preconfigu, dpkg-preconfigure, frontend, apt-key, debconf, debconf-apt-pr]
+
+# postgres container entrypoint sets mode 03775 on /run/postgresql.
+- macro: hg_postgres_runtime_chmod
+  condition: (proc.name = chmod and proc.cmdline startswith "chmod 03775 /run/postgresql")
+
+# 2026-12-18 hostguard: man-db.postinst (run by dpkg during unattended-upgrades) drops privileges with an
+# inline perl one-liner that reads /etc/shadow, then execs mandb. Require the exact chain
+# perl <- man-db.postinst <- dpkg so a bare perl or a spoofed parent name still alerts.
+- macro: hg_mandb_postinst_perl
+  condition: >
+    (proc.name = perl and proc.exepath = /usr/bin/perl
+     and proc.pname = man-db.postinst and proc.aname[2] = dpkg)
+
+- rule: HostGuard - Sensitive Credential File Read
+  desc: >
+    /etc/shadow, /etc/gshadow or /etc/security/opasswd was opened for reading by a process that
+    is not an authentication component (credential dumping, unshadow/john).
+  condition: >
+    hg_open_read
+    and fd.name in (/etc/shadow, /etc/gshadow, /etc/shadow-, /etc/gshadow-, /etc/security/opasswd)
+    and not proc.name in (hg_shadow_readers)
+    and not proc.name in (hg_pkg_mgmt)
+    and not proc.name in (hg_pkg_helpers)
+    and not hg_mandb_postinst_perl
+  output: >
+    Sensitive credential file read (user=%user.name uid=%user.uid process=%proc.name pid=%proc.pid
+    ppid=%proc.ppid parent=%proc.pname file=%fd.name exe=%proc.exepath cmdline=%proc.cmdline)
+  priority: ERROR
+  tags: [hostguard, hostguard.category=custom, mitre_credential_access, T1003.008]
+
+- rule: HostGuard - SSH Private Key Read By Unexpected Process
+  desc: A user's SSH private key was read by something other than ssh client tooling (key theft).
+  condition: >
+    hg_open_read
+    and fd.name contains "/.ssh/id_"
+    and not fd.name endswith ".pub"
+    and not proc.name in (ssh, scp, sftp, ssh-add, ssh-agent, ssh-keygen, sshd, git, rsync, ansible, ansible-playboo, code, sshfs)
+    and not proc.name in (hg_pkg_mgmt)
+  output: >
+    SSH private key read (user=%user.name uid=%user.uid process=%proc.name pid=%proc.pid
+    parent=%proc.pname file=%fd.name cmdline=%proc.cmdline)
+  priority: WARNING
+  tags: [hostguard, hostguard.category=custom, mitre_credential_access, T1552.004]
+
+- rule: HostGuard - Account Database Modified
+  desc: >
+    /etc/passwd, /etc/shadow, /etc/group or /etc/gshadow was written directly by a process that is not
+    a standard account-management tool (backdoor account, uid 0 injection).
+  condition: >
+    hg_open_write
+    and fd.name in (/etc/passwd, /etc/shadow, /etc/group, /etc/gshadow)
+    and not proc.name in (hg_account_tools)
+    and not proc.name in (hg_pkg_mgmt)
+    and not hg_docker_overlay_unpack
+  output: >
+    Account database written by unexpected process (user=%user.name uid=%user.uid process=%proc.name
+    pid=%proc.pid parent=%proc.pname file=%fd.name cmdline=%proc.cmdline)
+  priority: CRITICAL
+  tags: [hostguard, hostguard.category=persistence, mitre_persistence, T1136.001]
+
+- rule: HostGuard - User Account Created Or Elevated
+  desc: >
+    An account tool created a user, or added a user to a privileged group / set uid 0.
+    Intended for audit; legitimate demo-admin activity is expected to be rare on servers.
+  condition: >
+    evt.type in (execve, execveat) and evt.rawres=0
+    and (proc.name in (useradd, adduser)
+         or (proc.name = usermod and (proc.cmdline contains " -u 0" or proc.cmdline contains "-o"
+             or proc.cmdline contains "sudo" or proc.cmdline contains "wheel" or proc.cmdline contains "root")))
+    and not proc.pname in (hg_pkg_mgmt)
+  output: >
+    User account created or elevated (user=%user.name uid=%user.uid process=%proc.name pid=%proc.pid
+    parent=%proc.pname cmdline=%proc.cmdline)
+  priority: WARNING
+  tags: [hostguard, hostguard.category=persistence, mitre_persistence, T1136.001]
+
+- rule: HostGuard - System Binary Modified
+  desc: >
+    A file under /bin, /sbin, /usr/bin, /usr/sbin, /usr/local/bin or /lib/modules was opened for write
+    by a non package-manager process (trojanized binary, rootkit). Equivalent to wazuh FIM on system paths.
+  condition: >
+    hg_open_write
+    and hg_sys_bin_path
+    and not proc.name in (hg_pkg_mgmt)
+    and not proc.name in (pip, pip3, npm, gem, cargo, go, install, cp, make, dkms, depmod, ldconfig, update-alternat, containerd, dockerd, snap, flatpak, falcoctl)
+    and not hg_docker_overlay_unpack
+  output: >
+    System binary modified (user=%user.name uid=%user.uid process=%proc.name pid=%proc.pid
+    parent=%proc.pname file=%fd.name cmdline=%proc.cmdline)
+  priority: ERROR
+  tags: [hostguard, hostguard.category=custom, mitre_defense_evasion, T1554]
+
+- rule: HostGuard - System Binary Renamed Or Deleted
+  desc: A system binary was renamed or deleted outside of package management (binary replacement).
+  condition: >
+    evt.type in (rename, renameat, renameat2, unlink, unlinkat) and evt.rawres=0
+    and (evt.arg.path startswith /bin/ or evt.arg.path startswith /sbin/ or evt.arg.path startswith /usr/bin/ or evt.arg.path startswith /usr/sbin/
+         or evt.arg.name startswith /bin/ or evt.arg.name startswith /sbin/ or evt.arg.name startswith /usr/bin/ or evt.arg.name startswith /usr/sbin/
+         or evt.arg.oldpath startswith /bin/ or evt.arg.oldpath startswith /usr/bin/ or evt.arg.oldpath startswith /usr/sbin/ or evt.arg.oldpath startswith /sbin/)
+    and not proc.name in (hg_pkg_mgmt)
+    and not proc.name in (update-alternat, ldconfig, snap, dockerd, containerd)
+  output: >
+    System binary renamed/deleted (user=%user.name process=%proc.name pid=%proc.pid parent=%proc.pname
+    evt=%evt.type path=%evt.arg.path name=%evt.arg.name oldpath=%evt.arg.oldpath newpath=%evt.arg.newpath cmdline=%proc.cmdline)
+  priority: ERROR
+  tags: [hostguard, hostguard.category=custom, mitre_defense_evasion, T1036.005]
+
+- rule: HostGuard - Log File Cleared Or Deleted
+  desc: >
+    A file under /var/log was truncated on open or deleted, or wtmp/btmp/lastlog was tampered with
+    (indicator removal). logrotate and journald are excluded.
+  condition: >
+    ((evt.type in (open, openat, openat2) and evt.rawres>=0 and evt.arg.flags contains O_TRUNC
+      and (fd.name startswith /var/log/ or fd.name in (/var/run/utmp, /run/utmp)))
+     or (evt.type in (unlink, unlinkat) and evt.rawres=0
+         and (evt.arg.path startswith /var/log/ or evt.arg.name startswith /var/log/)))
+    and not proc.name in (logrotate, systemd-journal, journalctl, rsyslogd, syslog-ng, auditd, systemd-tmpfile, cron, crond, anacron)
+    and not proc.name in (hg_pkg_mgmt)
+    and not proc.pname in (logrotate)
+  output: >
+    Log file cleared or deleted (user=%user.name uid=%user.uid process=%proc.name pid=%proc.pid
+    parent=%proc.pname evt=%evt.type file=%fd.name path=%evt.arg.path name=%evt.arg.name cmdline=%proc.cmdline)
+  priority: ERROR
+  tags: [hostguard, hostguard.category=custom, mitre_defense_evasion, T1070.002]
+
+- rule: HostGuard - Shell History Tampering
+  desc: Shell history was cleared, deleted or linked to /dev/null (history -c, rm .bash_history, ln -sf /dev/null).
+  condition: >
+    ((evt.type in (unlink, unlinkat) and evt.rawres=0
+      and (evt.arg.path endswith _history or evt.arg.name endswith _history))
+     or (evt.type in (symlink, symlinkat) and evt.rawres=0 and evt.arg.target = /dev/null
+         and (evt.arg.linkpath endswith _history))
+     or (evt.type in (open, openat, openat2) and evt.rawres>=0 and evt.arg.flags contains O_TRUNC
+         and fd.name endswith _history and not proc.name in (hg_shell_binaries)))
+  output: >
+    Shell history tampered (user=%user.name uid=%user.uid process=%proc.name pid=%proc.pid
+    parent=%proc.pname evt=%evt.type file=%fd.name path=%evt.arg.path name=%evt.arg.name cmdline=%proc.cmdline)
+  priority: WARNING
+  tags: [hostguard, hostguard.category=custom, mitre_defense_evasion, T1070.003]
+
+- rule: HostGuard - Kernel Module Loaded
+  desc: >
+    A kernel module was loaded via init_module/finit_module by something other than the normal
+    module loaders, or insmod loaded a module from outside /lib/modules (LKM rootkit).
+  condition: >
+    ((evt.type in (init_module, finit_module) and evt.rawres=0 and not proc.name in (hg_kmod_loaders))
+     or (evt.type in (execve, execveat) and evt.rawres=0 and proc.name = insmod
+         and not proc.cmdline contains "/lib/modules/"))
+    and not proc.name in (hg_pkg_mgmt)
+  output: >
+    Kernel module loaded (user=%user.name uid=%user.uid process=%proc.name pid=%proc.pid
+    parent=%proc.pname evt=%evt.type exe=%proc.exepath cmdline=%proc.cmdline)
+  priority: ERROR
+  tags: [hostguard, hostguard.category=malicious_process, mitre_persistence, T1547.006]
+
+- rule: HostGuard - Ptrace Process Injection
+  desc: >
+    A process attached to another process with ptrace (ATTACH/SEIZE/POKETEXT) and is not a known
+    debugger - typical of in-memory injection and credential scraping.
+  condition: >
+    evt.type = ptrace and evt.rawres=0
+    and (evt.arg.request contains PTRACE_ATTACH or evt.arg.request contains PTRACE_SEIZE
+         or evt.arg.request contains PTRACE_POKETEXT or evt.arg.request contains PTRACE_POKEDATA)
+    and not proc.name in (hg_debuggers)
+    and not proc.name in (hg_pkg_mgmt)
+  output: >
+    Ptrace injection attempt (user=%user.name uid=%user.uid process=%proc.name pid=%proc.pid
+    parent=%proc.pname request=%evt.arg.request exe=%proc.exepath cmdline=%proc.cmdline)
+  priority: ERROR
+  tags: [hostguard, hostguard.category=malicious_process, mitre_privilege_escalation, T1055.008]
+
+- rule: HostGuard - Security Service Disabled
+  desc: >
+    An attempt to stop/disable security controls: auditd, falco, hostguard-agent, SELinux enforcement,
+    AppArmor or the host firewall being flushed.
+  condition: >
+    evt.type in (execve, execveat) and evt.rawres=0
+    and ((proc.name in (systemctl, service) and (proc.cmdline contains "stop" or proc.cmdline contains "disable" or proc.cmdline contains "mask")
+          and (proc.cmdline contains "auditd" or proc.cmdline contains "falco" or proc.cmdline contains "hostguard" or proc.cmdline contains "apparmor"))
+         or (proc.name = setenforce and proc.cmdline contains "0")
+         or (proc.name = auditctl and (proc.cmdline contains " -D" or proc.cmdline contains "-e 0"))
+         or (proc.name in (iptables, ip6tables, nft) and (proc.cmdline contains " -F" or proc.cmdline contains "flush ruleset"))
+         or (proc.name = ufw and proc.cmdline contains "disable"))
+    and not proc.pname in (hg_pkg_mgmt)
+  output: >
+    Security control disabled (user=%user.name uid=%user.uid process=%proc.name pid=%proc.pid
+    parent=%proc.pname cmdline=%proc.cmdline)
+  priority: ERROR
+  tags: [hostguard, hostguard.category=custom, mitre_defense_evasion, T1562.001]
+
+- rule: HostGuard - Setuid Bit Set On File
+  desc: chmod set the setuid/setgid bit on a file outside package management (privilege escalation backdoor).
+  condition: >
+    evt.type in (chmod, fchmod, fchmodat) and evt.rawres=0
+    and (evt.arg.mode contains S_ISUID or evt.arg.mode contains S_ISGID)
+    and not proc.name in (hg_pkg_mgmt)
+    and not proc.name in (install, make, dockerd, containerd, snap)
+    and not hg_docker_overlay_unpack
+    and not hg_postgres_runtime_chmod
+  output: >
+    Setuid/setgid bit set (user=%user.name uid=%user.uid process=%proc.name pid=%proc.pid parent=%proc.pname
+    file=%evt.arg.filename fd=%fd.name mode=%evt.arg.mode cmdline=%proc.cmdline)
+  priority: ERROR
+  tags: [hostguard, hostguard.category=persistence, mitre_privilege_escalation, T1548.001]
+
+- rule: HostGuard - Non Root Process Gained Root Via Setuid
+  desc: >
+    A setuid-root binary that is not a standard privilege tool was executed by a non-root user and
+    spawned a shell (GTFOBins style escalation, e.g. find -exec /bin/sh -p).
+  condition: >
+    evt.type in (execve, execveat) and evt.rawres=0
+    and proc.name in (hg_shell_binaries)
+    and user.uid = 0 and proc.pname exists
+    and (proc.cmdline startswith "sh -p" or proc.cmdline startswith "bash -p" or proc.cmdline startswith "dash -p"
+         or proc.cmdline startswith "zsh -p" or proc.cmdline startswith "ksh -p" or proc.cmdline startswith "ash -p")
+    and user.loginuid > 0 and user.loginuid != 4294967295
+    and not proc.pname in (sudo, su, sshd, login, systemd, cron, crond, pkexec, runuser, doas)
+  output: >
+    Privileged shell spawned with -p by non-standard parent (user=%user.name uid=%user.uid loginuid=%user.loginuid
+    process=%proc.name pid=%proc.pid parent=%proc.pname pexe=%proc.pexepath cmdline=%proc.cmdline)
+  priority: CRITICAL
+  tags: [hostguard, hostguard.category=malicious_process, mitre_privilege_escalation, T1548.001]
+
+- rule: HostGuard - Timestomp File Timestamps
+  desc: touch was used to copy or set timestamps on files in system or web directories (anti-forensics).
+  condition: >
+    evt.type in (execve, execveat) and evt.rawres=0
+    and proc.name = touch
+    and (proc.cmdline contains " -r " or proc.cmdline contains "--reference" or proc.cmdline contains " -t " or proc.cmdline contains " -d ")
+    and (proc.cmdline contains "/bin/" or proc.cmdline contains "/sbin/" or proc.cmdline contains "/etc/"
+         or proc.cmdline contains "/var/www/" or proc.cmdline contains "/lib/")
+  output: >
+    File timestamp manipulation (user=%user.name uid=%user.uid process=%proc.name pid=%proc.pid
+    parent=%proc.pname cmdline=%proc.cmdline)
+  priority: WARNING
+  tags: [hostguard, hostguard.category=custom, mitre_defense_evasion, T1070.006]
+
+- rule: HostGuard - Fileless Execution From Memfd
+  desc: "A program was executed from a memfd or deleted file (fileless malware, e.g. /memfd: or (deleted))."
+  condition: >
+    evt.type in (execve, execveat) and evt.rawres=0
+    and (proc.exepath startswith "/memfd:" or proc.exepath contains "(deleted)" or proc.is_exe_from_memfd = true)
+    and not proc.name in (runc, containerd-shim, crun)
+  output: >
+    Fileless execution (user=%user.name uid=%user.uid process=%proc.name pid=%proc.pid
+    parent=%proc.pname exe=%proc.exepath cmdline=%proc.cmdline)
+  priority: CRITICAL
+  tags: [hostguard, hostguard.category=malicious_process, mitre_defense_evasion, T1620]

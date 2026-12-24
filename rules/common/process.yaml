@@ -1,0 +1,80 @@
+# HostGuard rules - Category C: malicious process
+# falco: >=0.36 (syscall source)
+# fields: evt.type evt.rawres proc.name proc.pname proc.exepath proc.cmdline proc.tty fd.rip fd.rport
+# os: all Linux
+# false positives: build systems running binaries from /tmp; allowlist by parent_process/file_path.
+# tests: rules/tests/rule_test_cases.yaml (C-*)
+
+- list: hg_miner_names
+  items: [xmrig, xmr-stak, minerd, cpuminer, ccminer, kdevtmpfsi, kinsing, t-rex, nbminer]
+
+- list: hg_system_daemons
+  items: [sshd, cron, crond, systemd, rsyslogd, dbus-daemon, mysqld, postgres, redis-server, mongod]
+
+- list: hg_miner_ports
+  items: [3333, 4444, 5555, 7777, 14444, 45560]
+
+- rule: HostGuard - ELF Executed From Temp Directory
+  desc: A program was executed whose executable path is in /tmp, /var/tmp or /dev/shm.
+  condition: >
+    evt.type in (execve, execveat) and evt.rawres=0
+    and (proc.exepath startswith "/tmp/" or proc.exepath startswith "/var/tmp/" or proc.exepath startswith "/dev/shm/")
+    and not proc.pname in (apt, apt-get, dpkg, yum, dnf, rpm, go, make, cc, gcc)
+  output: >
+    Executable launched from temp directory (user=%user.name uid=%user.uid process=%proc.name
+    pid=%proc.pid ppid=%proc.ppid parent=%proc.pname exe=%proc.exepath cmdline=%proc.cmdline)
+  priority: WARNING
+  tags: [hostguard, hostguard.category=malicious_process, mitre_execution, T1204]
+
+- rule: HostGuard - Process Name Masquerading
+  desc: >
+    Process name looks like a kernel thread or common daemon but its executable lives outside
+    standard system paths (e.g. [kworker] or sshd running from /tmp).
+  condition: >
+    evt.type in (execve, execveat) and evt.rawres=0
+    and (proc.name in (hg_system_daemons) or proc.name startswith "kworker" or proc.name startswith "[")
+    and not (proc.exepath startswith "/usr/" or proc.exepath startswith "/bin/" or proc.exepath startswith "/sbin/" or proc.exepath startswith "/lib/" or proc.exepath startswith "/opt/" or proc.exepath startswith "/snap/")
+  output: >
+    Process name masquerading (user=%user.name process=%proc.name pid=%proc.pid ppid=%proc.ppid
+    parent=%proc.pname exe=%proc.exepath cmdline=%proc.cmdline)
+  priority: ERROR
+  tags: [hostguard, hostguard.category=malicious_process, mitre_defense_evasion, T1036]
+
+- rule: HostGuard - Crypto Miner Indicators
+  desc: >
+    Known miner process name combined with miner-style arguments (stratum URL / pool options).
+    Name alone is not sufficient.
+  condition: >
+    evt.type in (execve, execveat) and evt.rawres=0
+    and (proc.cmdline contains "stratum+tcp" or proc.cmdline contains "stratum+ssl"
+         or (proc.name in (hg_miner_names) and (proc.cmdline contains "--donate-level" or proc.cmdline contains " -o " or proc.cmdline contains "--url")))
+  output: >
+    Crypto miner indicators (user=%user.name process=%proc.name pid=%proc.pid ppid=%proc.ppid
+    parent=%proc.pname exe=%proc.exepath cmdline=%proc.cmdline)
+  priority: ERROR
+  tags: [hostguard, hostguard.category=malicious_process, mitre_impact, T1496]
+
+- rule: HostGuard - Connection To Mining Pool Port
+  desc: A non-browser process outside system paths connected to a port commonly used by mining pools.
+  condition: >
+    evt.type = connect and evt.rawres=0 and fd.type in (ipv4, ipv6)
+    and fd.rport in (hg_miner_ports)
+    and not (proc.exepath startswith "/usr/" or proc.exepath startswith "/bin/" or proc.exepath startswith "/sbin/")
+  output: >
+    Connection to mining pool port (user=%user.name process=%proc.name pid=%proc.pid parent=%proc.pname
+    exe=%proc.exepath remote_ip=%fd.rip remote_port=%fd.rport proto=%fd.l4proto)
+  priority: WARNING
+  tags: [hostguard, hostguard.category=malicious_process, mitre_impact, T1496]
+
+- rule: HostGuard - System Daemon Spawned Interactive Shell
+  desc: A system service process (not sshd login) spawned a shell with a terminal or interactive flag.
+  condition: >
+    evt.type in (execve, execveat) and evt.rawres=0
+    and proc.name in (bash, sh, dash, zsh)
+    and proc.pname in (cron, crond, rsyslogd, dbus-daemon, mysqld, postgres, redis-server, mongod)
+    and (proc.cmdline contains " -i" or proc.tty != 0)
+  output: >
+    System daemon spawned interactive shell (user=%user.name process=%proc.name pid=%proc.pid
+    ppid=%proc.ppid parent=%proc.pname cmdline=%proc.cmdline tty=%proc.tty)
+  priority: ERROR
+  tags: [hostguard, hostguard.category=malicious_process, mitre_execution, T1059]

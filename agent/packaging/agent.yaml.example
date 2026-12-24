@@ -1,0 +1,32 @@
+server:
+  endpoint: https://hostguard.example.com:8443
+  connect_timeout: 5s
+  request_timeout: 15s
+  ca_file: /etc/hostguard/certs/ca.crt
+
+agent:
+  heartbeat_interval: 30s
+  config_interval: 60s
+  batch_size: 200
+  flush_interval: 5s
+  state_dir: /var/lib/hostguard
+  install_token_file: /etc/hostguard/install-token
+
+spool:
+  type: sqlite
+  path: /var/lib/hostguard/spool/events.db
+  max_size_mb: 512
+  retention_hours: 72
+
+falco:
+  manage_installation: true
+  preferred_driver: modern_ebpf
+  rules_dir: /etc/hostguard/rules
+  json_output: true
+  events_file: /var/log/falco/events.json
+  service: falco
+
+security:
+  tls_verify: true
+  client_certificate: /etc/hostguard/certs/agent.crt
+  client_key: /etc/hostguard/certs/agent.key

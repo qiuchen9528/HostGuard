@@ -1,0 +1,31 @@
+# HostGuard rules - network observation (supports categories A/C)
+# falco: >=0.36 (syscall source)
+# fields: evt.type evt.rawres proc.name proc.pname proc.cmdline fd.type fd.sip fd.sport
+# os: all Linux
+# false positives: admins using nc/socat for diagnostics; NOTICE level only, allowlist by user/host.
+# tests: rules/tests/rule_test_cases.yaml (N-*)
+
+- list: hg_netcat_like
+  items: [nc, ncat, netcat, nc.traditional, nc.openbsd, socat]
+
+- rule: HostGuard - Network Tool Executed
+  desc: Observation - a netcat/socat style tool was executed. Low confidence, NOTICE only.
+  condition: >
+    evt.type in (execve, execveat) and evt.rawres=0
+    and proc.name in (hg_netcat_like)
+  output: >
+    Network tool executed (user=%user.name process=%proc.name pid=%proc.pid ppid=%proc.ppid
+    parent=%proc.pname cmdline=%proc.cmdline)
+  priority: NOTICE
+  tags: [hostguard, hostguard.category=reverse_shell, mitre_discovery]
+
+- rule: HostGuard - Interpreter Listening Socket
+  desc: A scripting interpreter started listening on a network port (possible bind shell).
+  condition: >
+    evt.type = listen and evt.rawres=0
+    and proc.name in (bash, sh, perl, python, python3, php, ruby)
+  output: >
+    Interpreter listening on socket (user=%user.name process=%proc.name pid=%proc.pid parent=%proc.pname
+    connection=%fd.name cmdline=%proc.cmdline)
+  priority: WARNING
+  tags: [hostguard, hostguard.category=reverse_shell, mitre_command_and_control, T1571]

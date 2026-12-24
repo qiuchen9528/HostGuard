@@ -1,0 +1,8 @@
+# HostGuard profile - CentOS 7 (kernel 3.10, legacy)
+# compat: partial at best; modern_ebpf unsupported. Only kmod driver may work on 3.10 kernels
+# and HostGuard reports compat_level=unsupported for kernels < 4.4. Deploy only after manual validation.
+
+- list: hg_pkg_mgmt
+  items: [yum-cron, rhsmcertd]
+  override:
+    items: append

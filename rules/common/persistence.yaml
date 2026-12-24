@@ -1,0 +1,75 @@
+# HostGuard rules - Category E: persistence
+# falco: >=0.36 (syscall source)
+# fields: evt.type evt.rawres evt.is_open_write fd.name evt.arg.path evt.arg.name evt.arg.newpath evt.arg.oldpath proc.name proc.pname
+# os: all Linux (/usr/lib/systemd/system covered for RHEL family)
+# false positives: package managers, config management (ansible/puppet/chef/salt); excluded below or via allowlist.
+# tests: rules/tests/rule_test_cases.yaml (E-*)
+
+- list: hg_pkg_mgmt
+  items: [apt, apt-get, dpkg, yum, dnf, rpm, unattended-upgr, packagekitd, snapd, ansible-playboo, puppet, chef-client, salt-minion, systemd, systemctl, crontab, visudo, sshd, useradd, usermod]
+
+- macro: hg_persist_path
+  condition: >
+    (fd.name = /etc/crontab or fd.name startswith /etc/cron. or fd.name startswith /var/spool/cron
+     or fd.name startswith /etc/systemd/system/ or fd.name startswith /usr/lib/systemd/system/
+     or fd.name = /etc/rc.local or fd.name endswith /.ssh/authorized_keys
+     or fd.name = /etc/profile or fd.name startswith /etc/profile.d/
+     or fd.name = /etc/ld.so.preload or fd.name = /etc/sudoers or fd.name startswith /etc/sudoers.d/)
+
+- macro: hg_persist_arg
+  condition: >
+    (evt.arg.path contains /etc/cron or evt.arg.path contains /var/spool/cron
+     or evt.arg.path contains /etc/systemd/system/ or evt.arg.path contains authorized_keys
+     or evt.arg.path contains /etc/sudoers or evt.arg.path contains /etc/ld.so.preload
+     or evt.arg.name contains /etc/cron or evt.arg.name contains /etc/systemd/system/
+     or evt.arg.name contains authorized_keys or evt.arg.name contains /etc/sudoers
+     or evt.arg.newpath contains /etc/cron or evt.arg.newpath contains /etc/systemd/system/
+     or evt.arg.newpath contains authorized_keys or evt.arg.newpath contains /etc/sudoers
+     or evt.arg.newpath contains /etc/ld.so.preload)
+
+- rule: HostGuard - Persistence File Modified
+  desc: A cron, systemd, rc.local, SSH authorized_keys, profile, ld.so.preload or sudoers file was opened for writing.
+  condition: >
+    evt.type in (open, openat, openat2) and evt.is_open_write=true and evt.rawres>=0
+    and hg_persist_path
+    and not proc.name in (hg_pkg_mgmt)
+    and not hg_docker_overlay_unpack
+  output: >
+    Persistence file opened for write (user=%user.name uid=%user.uid process=%proc.name pid=%proc.pid
+    ppid=%proc.ppid parent=%proc.pname file=%fd.name cmdline=%proc.cmdline)
+  priority: WARNING
+  tags: [hostguard, hostguard.category=persistence, mitre_persistence, T1053]
+
+- rule: HostGuard - Persistence File Renamed Or Deleted
+  desc: A persistence location was the target of rename/unlink/link (atomic replace or tampering).
+  condition: >
+    evt.type in (rename, renameat, renameat2, unlink, unlinkat, link, linkat, symlink, symlinkat) and evt.rawres=0
+    and hg_persist_arg
+    and not proc.name in (hg_pkg_mgmt)
+  output: >
+    Persistence file renamed/deleted (user=%user.name process=%proc.name pid=%proc.pid parent=%proc.pname
+    evt=%evt.type path=%evt.arg.path name=%evt.arg.name newpath=%evt.arg.newpath cmdline=%proc.cmdline)
+  priority: WARNING
+  tags: [hostguard, hostguard.category=persistence, mitre_persistence, T1543]
+
+- rule: HostGuard - Persistence File Permission Or Owner Changed
+  desc: chmod/chown on a persistence location.
+  condition: >
+    evt.type in (chmod, fchmod, fchmodat, chown, fchown, fchownat, lchown) and evt.rawres=0
+    and (hg_persist_arg or hg_persist_path)
+    and not proc.name in (hg_pkg_mgmt)
+  output: >
+    Persistence file permission/owner changed (user=%user.name process=%proc.name pid=%proc.pid
+    parent=%proc.pname evt=%evt.type path=%evt.arg.path file=%fd.name cmdline=%proc.cmdline)
+  priority: WARNING
+  tags: [hostguard, hostguard.category=persistence, mitre_persistence, T1222]
+
+- rule: HostGuard - LD Preload Hijack
+  desc: /etc/ld.so.preload was written - commonly used by rootkits.
+  condition: >
+    evt.type in (open, openat, openat2) and evt.is_open_write=true and evt.rawres>=0
+    and fd.name = /etc/ld.so.preload
+  output: >
+    ld.so.preload written (user=%user.name process=%proc.name pid=%proc.pid parent=%proc.pname cmdline=%proc.cmdline)
+  priority: ERROR
+  tags: [hostguard, hostguard.category=persistence, mitre_privilege_escalation, T1574.006]

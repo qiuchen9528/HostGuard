@@ -1,0 +1,57 @@
+# HostGuard rules - Category D: WebShell / web service exploitation
+# falco: >=0.36 (syscall source)
+# fields: evt.type evt.rawres proc.name proc.pname proc.aname proc.cmdline fd.name evt.is_open_write
+# os: all Linux
+# false positives: CGI apps or deploy hooks legitimately spawning shells; allowlist by parent_process+cmdline.
+# Titles intentionally say "suspected" - spawning a shell alone does not confirm a WebShell.
+# tests: rules/tests/rule_test_cases.yaml (D-*)
+
+- list: hg_web_servers
+  items: [nginx, apache2, httpd, php-fpm, php-fpm7.4, php-fpm8.1, php-fpm8.2, lighttpd, tomcat, java, gunicorn, uwsgi, caddy]
+
+- list: hg_web_children
+  items: [bash, sh, dash, zsh, python, python2, python3, perl, php, ruby, node, nc, ncat, netcat, socat, curl, wget]
+
+- macro: hg_web_parent
+  condition: (proc.pname in (hg_web_servers) or proc.aname[2] in (hg_web_servers))
+
+- rule: HostGuard - Web Service Spawned Abnormal Process
+  desc: >
+    A web server / application server process spawned a shell, interpreter, network tool or
+    download tool. Suspected WebShell or RCE exploitation; requires investigation.
+  condition: >
+    evt.type in (execve, execveat) and evt.rawres=0
+    and proc.name in (hg_web_children)
+    and hg_web_parent
+  output: >
+    Web service spawned abnormal process - suspected WebShell (user=%user.name uid=%user.uid process=%proc.name
+    pid=%proc.pid ppid=%proc.ppid parent=%proc.pname ancestors=%proc.aname[2] exe=%proc.exepath cmdline=%proc.cmdline)
+  priority: ERROR
+  tags: [hostguard, hostguard.category=webshell, mitre_persistence, T1505.003]
+
+- rule: HostGuard - Web Service Shell With Outbound Connection
+  desc: A shell descended from a web service opened an outbound network connection (high confidence).
+  condition: >
+    evt.type = connect and fd.type in (ipv4, ipv6)
+    and fd.sip != "127.0.0.1"
+    and proc.name in (bash, sh, dash, zsh, nc, ncat, socat, python, python3, perl, php)
+    and hg_web_parent
+  output: >
+    Web service shell made outbound connection - suspected WebShell (user=%user.name process=%proc.name
+    pid=%proc.pid ppid=%proc.ppid parent=%proc.pname cmdline=%proc.cmdline remote_ip=%fd.sip remote_port=%fd.sport proto=%fd.l4proto)
+  priority: CRITICAL
+  tags: [hostguard, hostguard.category=webshell, mitre_command_and_control, T1505.003]
+
+- rule: HostGuard - Web Service Wrote Persistence Location
+  desc: A web service process opened SSH, cron, systemd or sudoers locations for writing.
+  condition: >
+    evt.type in (open, openat, openat2) and evt.is_open_write=true
+    and (proc.name in (hg_web_servers)
+         or (proc.name in (php, python, python3, perl, bash, sh) and hg_web_parent))
+    and (fd.name contains "/.ssh/" or fd.name startswith "/etc/cron" or fd.name startswith "/var/spool/cron"
+         or fd.name startswith "/etc/systemd/system/" or fd.name startswith "/etc/sudoers")
+  output: >
+    Web service wrote persistence location (user=%user.name process=%proc.name pid=%proc.pid parent=%proc.pname
+    file=%fd.name cmdline=%proc.cmdline)
+  priority: ERROR
+  tags: [hostguard, hostguard.category=webshell, mitre_persistence, T1053]

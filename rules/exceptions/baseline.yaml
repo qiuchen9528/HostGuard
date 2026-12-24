@@ -1,0 +1,14 @@
+# HostGuard baseline exceptions
+# Every change must record reason / date / author below (requirement 5.4).
+# 2026-12-15 hostguard: initial baseline - monitoring agents and config management tools.
+
+- list: hg_pkg_mgmt
+  items: [hostguard-agent, falco, falcoctl, cloud-init, google_guest_ag, amazon-ssm-agen, waagent]
+  override:
+    items: append
+
+# 2026-12-16 hostguard: allow pg_isready (perl wrapper) healthcheck in containers reading /etc/shadow (FP of 'Read sensitive file untrusted').
+- macro: user_known_read_sensitive_files_activities
+  condition: or (container.id != host and (proc.name = pg_isready or proc.pname = pg_isready or proc.cmdline startswith "pg_isready" or proc.cmdline contains "/pg_isready"))
+  override:
+    condition: append

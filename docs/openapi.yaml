@@ -1,0 +1,909 @@
+openapi: 3.1.0
+info:
+  title: HostGuard API
+  version: 0.1.0
+  description: |
+    HostGuard Linux HIDS 中心端 API。时间均为 UTC (RFC3339)。
+    管理 API 监听 :8080，使用 Cookie 会话 hg_session，非 GET 请求需携带 X-CSRF-Token。
+    Agent API 监听 :8443，除 register 外均需 mTLS 客户端证书 (CN=agent_id)。
+    错误统一返回 Error 结构并带 request_id。
+servers:
+  - url: https://hostguard.example.com/api/v1
+    description: 管理 API
+  - url: https://hostguard.example.com:8443/api/v1
+    description: Agent API
+tags:
+  - name: auth
+  - name: dashboard
+  - name: agents
+  - name: alerts
+  - name: rules
+  - name: allowlists
+  - name: notifications
+  - name: audit
+  - name: agent-api
+security:
+  - session: []
+    csrf: []
+components:
+  securitySchemes:
+    session:
+      type: apiKey
+      in: cookie
+      name: hg_session
+    csrf:
+      type: apiKey
+      in: header
+      name: X-CSRF-Token
+    mtls:
+      type: mutualTLS
+  parameters:
+    id:
+      name: id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    limit:
+      name: limit
+      in: query
+      schema: {type: integer, minimum: 1, maximum: 500, default: 50}
+    offset:
+      name: offset
+      in: query
+      schema: {type: integer, minimum: 0, default: 0}
+  responses:
+    Error:
+      description: 错误
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    OK:
+      description: 成功
+      content:
+        application/json:
+          schema: {type: object}
+  schemas:
+    Error:
+      type: object
+      required: [error, request_id]
+      properties:
+        error:
+          type: object
+          properties:
+            code: {type: string, examples: [bad_request, unauthorized, forbidden, not_found, conflict, csrf_failed, self_approval]}
+            message: {type: string}
+        request_id: {type: string}
+    Severity:
+      type: string
+      enum: [CRITICAL, HIGH, MEDIUM, LOW, INFO]
+    AlertStatus:
+      type: string
+      enum: [new, investigating, confirmed, false_positive, resolved, ignored]
+    User:
+      type: object
+      properties:
+        id: {type: string}
+        username: {type: string}
+        display_name: {type: string}
+        roles: {type: array, items: {type: string}}
+        permissions: {type: array, items: {type: string}}
+    Inventory:
+      type: object
+      properties:
+        hostname: {type: string}
+        primary_ip: {type: string}
+        all_ips: {type: array, items: {type: string}}
+        os_name: {type: string}
+        os_version: {type: string}
+        kernel_version: {type: string}
+        arch: {type: string}
+        glibc_version: {type: string}
+        cpu_cores: {type: integer}
+        memory_mb: {type: integer}
+        agent_version: {type: string}
+    Health:
+      type: object
+      properties:
+        falco_service: {type: string, enum: [running, stopped, not_installed]}
+        falco_version: {type: string}
+        driver_type: {type: string}
+        driver_status: {type: string}
+        event_source_status: {type: string}
+        rules_loaded: {type: boolean}
+        rule_version: {type: string}
+        rule_error: {type: string}
+        compat_level: {type: string, enum: [full, partial, unsupported, unknown]}
+        compat_reason: {type: string}
+        local_spool_size: {type: integer}
+        pending_event_count: {type: integer}
+        dropped_event_count: {type: integer}
+        upload_failure_count: {type: integer}
+        falco_restarts: {type: integer}
+        clock_skew_seconds: {type: integer}
+        last_event_time: {type: string, format: date-time}
+    Agent:
+      allOf:
+        - $ref: '#/components/schemas/Inventory'
+        - type: object
+          properties:
+            id: {type: string}
+            status: {type: string, enum: [online, suspect_offline, offline, degraded, unsupported]}
+            detection_status: {type: string, enum: [active, degraded, disabled]}
+            falco_version: {type: string}
+            rule_version: {type: string}
+            tags: {type: array, items: {type: string}}
+            last_seen_at: {type: string, format: date-time}
+            cert_expires_at: {type: string, format: date-time}
+            revoked: {type: boolean}
+    Event:
+      type: object
+      description: 标准事件结构 (需求 9.1)，缺失字段为 null
+      required: [event_id, event_time, rule]
+      properties:
+        event_id: {type: string, format: uuid}
+        event_time: {type: string, format: date-time}
+        hostname: {type: [string, 'null']}
+        source: {type: string, default: falco}
+        falco_version: {type: [string, 'null']}
+        rule:
+          type: object
+          properties:
+            name: {type: string}
+            priority: {type: string}
+            category: {type: [string, 'null']}
+            version: {type: [string, 'null']}
+        process:
+          type: [object, 'null']
+          properties:
+            name: {type: [string, 'null']}
+            pid: {type: [integer, 'null']}
+            ppid: {type: [integer, 'null']}
+            parent: {type: [string, 'null']}
+            exe: {type: [string, 'null']}
+            cmdline: {type: [string, 'null']}
+        user:
+          type: [object, 'null']
+          properties:
+            name: {type: [string, 'null']}
+            uid: {type: [integer, 'null']}
+        file:
+          type: [object, 'null']
+          properties:
+            path: {type: [string, 'null']}
+            operation: {type: [string, 'null']}
+        network:
+          type: [object, 'null']
+          properties:
+            protocol: {type: [string, 'null']}
+            remote_ip: {type: [string, 'null']}
+            remote_port: {type: [integer, 'null']}
+        raw: {type: object}
+    Alert:
+      type: object
+      properties:
+        id: {type: string}
+        agent_id: {type: string}
+        hostname: {type: string}
+        rule_key: {type: string}
+        rule_name: {type: string}
+        rule_version: {type: string}
+        category: {type: string}
+        severity: {$ref: '#/components/schemas/Severity'}
+        status: {$ref: '#/components/schemas/AlertStatus'}
+        first_seen_at: {type: string, format: date-time}
+        last_seen_at: {type: string, format: date-time}
+        occurrence_count: {type: integer}
+        process_name: {type: [string, 'null']}
+        parent_process: {type: [string, 'null']}
+        user_name: {type: [string, 'null']}
+        cmdline: {type: [string, 'null'], description: 无 sensitive:read 权限时脱敏}
+        remote_ip: {type: [string, 'null']}
+        remote_port: {type: [integer, 'null']}
+        assigned_to: {type: [string, 'null']}
+    Rule:
+      type: object
+      properties:
+        id: {type: string}
+        rule_key: {type: string}
+        name: {type: string}
+        category: {type: string, enum: [reverse_shell, malicious_script, malicious_process, webshell, persistence, agent_health, custom]}
+        severity: {$ref: '#/components/schemas/Severity'}
+        description: {type: string}
+        false_positive_notes: {type: string}
+        yaml_content: {type: string}
+        enabled: {type: boolean}
+        version: {type: integer}
+    RuleInput:
+      type: object
+      required: [rule_key, name, category, severity, yaml_content]
+      properties:
+        rule_key: {type: string}
+        name: {type: string}
+        category: {type: string}
+        severity: {$ref: '#/components/schemas/Severity'}
+        description: {type: string}
+        false_positive_notes: {type: string}
+        yaml_content: {type: string}
+        enabled: {type: boolean}
+    Validation:
+      type: object
+      properties:
+        valid: {type: boolean}
+        errors: {type: array, items: {type: string}}
+        warnings: {type: array, items: {type: string}}
+        rules: {type: array, items: {type: string}}
+    Selector:
+      type: object
+      properties:
+        agent_ids: {type: array, items: {type: string}}
+        tags: {type: array, items: {type: string}}
+        all: {type: boolean}
+    Deployment:
+      type: object
+      properties:
+        id: {type: string}
+        rule_version: {type: string}
+        previous_version: {type: [string, 'null']}
+        target_selector: {$ref: '#/components/schemas/Selector'}
+        rollout_percent: {type: integer}
+        stage: {type: string, enum: [test, canary, full]}
+        status: {type: string, enum: [running, completed, rolled_back, timeout]}
+        total_agents: {type: integer}
+        success_agents: {type: integer}
+        failed_agents: {type: integer}
+        created_at: {type: string, format: date-time}
+        finished_at: {type: [string, 'null'], format: date-time}
+    AllowlistEntry:
+      type: object
+      required: [name, type, value, reason, scope]
+      properties:
+        id: {type: string, readOnly: true}
+        name: {type: string}
+        type: {type: string, enum: [process, parent_process, cmdline, file_path, remote_ip, user, host]}
+        rule_key: {type: [string, 'null']}
+        value: {description: 匹配值，支持通配，禁止单独 "*"}
+        scope:
+          type: object
+          properties:
+            agent_ids: {type: array, items: {type: string}}
+            tags: {type: array, items: {type: string}}
+            global: {type: boolean}
+        reason: {type: string}
+        expires_at: {type: [string, 'null'], format: date-time, description: 全局条目必须设置且不超过 max_global_days}
+        status: {type: string, enum: [pending, active, rejected, disabled, expired], readOnly: true}
+        hit_count: {type: integer, readOnly: true}
+    NotificationChannel:
+      type: object
+      required: [name, type, config]
+      properties:
+        id: {type: string, readOnly: true}
+        name: {type: string}
+        type: {type: string, enum: [webhook, dingtalk, wecom, feishu, email]}
+        config: {type: object}
+        min_severity: {$ref: '#/components/schemas/Severity'}
+        enabled: {type: boolean}
+    RuleOffer:
+      type: object
+      properties:
+        deployment_id: {type: string}
+        version: {type: [string, 'null']}
+        manifest: {type: string, contentEncoding: base64, description: 原始 manifest JSON 字节}
+        signature: {type: string, contentEncoding: base64, description: ed25519 签名}
+paths:
+  /auth/login:
+    post:
+      tags: [auth]
+      security: []
+      summary: 登录 (失败 5 次锁定 15 分钟)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: {type: string}
+                password: {type: string, format: password}
+      responses:
+        '200':
+          description: 登录成功，设置 hg_session Cookie
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  user: {$ref: '#/components/schemas/User'}
+                  csrf_token: {type: string}
+        '401': {$ref: '#/components/responses/Error'}
+        '423': {$ref: '#/components/responses/Error'}
+  /auth/logout:
+    post:
+      tags: [auth]
+      responses:
+        '204': {description: 已注销}
+  /auth/me:
+    get:
+      tags: [auth]
+      security: [{session: []}]
+      responses:
+        '200':
+          description: 当前用户
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/User'}
+        '401': {$ref: '#/components/responses/Error'}
+  /dashboard/overview:
+    get:
+      tags: [dashboard]
+      summary: 总览 (需 report:read)
+      security: [{session: []}]
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+  /reports/alerts:
+    get:
+      tags: [dashboard]
+      summary: 告警报表 (需 report:read)
+      security: [{session: []}]
+      parameters:
+        - {name: from, in: query, schema: {type: string, format: date-time}}
+        - {name: to, in: query, schema: {type: string, format: date-time}}
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+  /agents:
+    get:
+      tags: [agents]
+      summary: 主机列表 (需 agent:read)
+      security: [{session: []}]
+      parameters:
+        - {$ref: '#/components/parameters/limit'}
+        - {$ref: '#/components/parameters/offset'}
+        - {name: q, in: query, schema: {type: string}}
+        - {name: os, in: query, schema: {type: string}}
+        - {name: kernel, in: query, schema: {type: string}}
+        - {name: falco_version, in: query, schema: {type: string}}
+        - {name: tag, in: query, schema: {type: string}}
+        - {name: status, in: query, schema: {type: string}}
+      responses:
+        '200':
+          description: 列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/Agent'}}
+                  total: {type: integer}
+  /agents/{id}:
+    get:
+      tags: [agents]
+      security: [{session: []}]
+      parameters: [{$ref: '#/components/parameters/id'}]
+      responses:
+        '200':
+          description: 主机详情
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Agent'}
+        '404': {$ref: '#/components/responses/Error'}
+  /agents/{id}/tags:
+    post:
+      tags: [agents]
+      summary: 设置标签 (需 agent:write)
+      parameters: [{$ref: '#/components/parameters/id'}]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                tags: {type: array, items: {type: string}}
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+  /agents/{id}/revoke:
+    post:
+      tags: [agents]
+      summary: 吊销 Agent 及其证书 (需 agent:write)
+      parameters: [{$ref: '#/components/parameters/id'}]
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+  /install-tokens:
+    get:
+      tags: [agents]
+      summary: 安装令牌列表 (不返回令牌明文)
+      security: [{session: []}]
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+    post:
+      tags: [agents]
+      summary: 创建安装令牌 (明文仅返回一次)
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                max_uses: {type: integer, default: 1}
+                ttl_hours: {type: integer, default: 24}
+      responses:
+        '201':
+          description: 已创建
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: {type: string}
+                  token: {type: string, description: hgi_ 前缀}
+                  max_uses: {type: integer}
+                  expires_at: {type: string, format: date-time}
+  /install-tokens/{id}:
+    delete:
+      tags: [agents]
+      parameters: [{$ref: '#/components/parameters/id'}]
+      responses:
+        '204': {description: 已吊销}
+  /alerts:
+    get:
+      tags: [alerts]
+      summary: 告警列表 (需 alert:read)
+      security: [{session: []}]
+      parameters:
+        - {$ref: '#/components/parameters/limit'}
+        - {$ref: '#/components/parameters/offset'}
+        - {name: severity, in: query, schema: {type: string}, description: 逗号分隔多值}
+        - {name: status, in: query, schema: {type: string}, description: 逗号分隔多值}
+        - {name: category, in: query, schema: {type: string}, description: 逗号分隔多值}
+        - {name: agent_id, in: query, schema: {type: string}}
+        - {name: rule_key, in: query, schema: {type: string}}
+        - {name: hostname, in: query, schema: {type: string}}
+        - {name: remote_ip, in: query, schema: {type: string}}
+        - {name: user_name, in: query, schema: {type: string}}
+        - {name: q, in: query, schema: {type: string}}
+        - {name: from, in: query, schema: {type: string, format: date-time}}
+        - {name: to, in: query, schema: {type: string, format: date-time}}
+      responses:
+        '200':
+          description: 列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/Alert'}}
+                  total: {type: integer}
+  /alerts/export:
+    get:
+      tags: [alerts]
+      summary: 导出 CSV (需 alert:export，写审计)
+      security: [{session: []}]
+      responses:
+        '200':
+          description: CSV
+          content:
+            text/csv: {}
+  /alerts/{id}:
+    get:
+      tags: [alerts]
+      security: [{session: []}]
+      parameters: [{$ref: '#/components/parameters/id'}]
+      responses:
+        '200':
+          description: 告警详情含 notes 与 host
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  alert: {$ref: '#/components/schemas/Alert'}
+                  notes: {type: array, items: {type: object}}
+                  host: {$ref: '#/components/schemas/Agent'}
+        '404': {$ref: '#/components/responses/Error'}
+  /alerts/{id}/status:
+    patch:
+      tags: [alerts]
+      summary: 更新状态 (false_positive/ignored 必须填写 comment)
+      parameters: [{$ref: '#/components/parameters/id'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status: {$ref: '#/components/schemas/AlertStatus'}
+                comment: {type: string}
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '400': {$ref: '#/components/responses/Error'}
+  /alerts/{id}/notes:
+    post:
+      tags: [alerts]
+      parameters: [{$ref: '#/components/parameters/id'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [content]
+              properties:
+                content: {type: string}
+      responses:
+        '201': {$ref: '#/components/responses/OK'}
+  /rules:
+    get:
+      tags: [rules]
+      security: [{session: []}]
+      responses:
+        '200':
+          description: 规则列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/Rule'}}
+    post:
+      tags: [rules]
+      summary: 创建规则 (需 rule:write，自动校验)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RuleInput'}
+      responses:
+        '201':
+          description: 已创建
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: {type: string}
+                  validation: {$ref: '#/components/schemas/Validation'}
+  /rules/{id}:
+    get:
+      tags: [rules]
+      security: [{session: []}]
+      parameters: [{$ref: '#/components/parameters/id'}]
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+    put:
+      tags: [rules]
+      summary: 更新规则 (YAML 变更时 version+1 并写历史)
+      parameters: [{$ref: '#/components/parameters/id'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RuleInput'}
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+  /rules/validate:
+    post:
+      tags: [rules]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [yaml_content]
+              properties:
+                yaml_content: {type: string}
+      responses:
+        '200':
+          description: 校验结果
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Validation'}
+  /rules/bundles:
+    get:
+      tags: [rules]
+      security: [{session: []}]
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+    post:
+      tags: [rules]
+      summary: 打包并签名当前启用规则 (需 rule:deploy)
+      responses:
+        '201': {$ref: '#/components/responses/OK'}
+  /rules/deployments:
+    get:
+      tags: [rules]
+      security: [{session: []}]
+      parameters:
+        - {$ref: '#/components/parameters/limit'}
+        - {$ref: '#/components/parameters/offset'}
+      responses:
+        '200':
+          description: 部署列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/Deployment'}}
+    post:
+      tags: [rules]
+      summary: 发布规则 (version 为空则自动打包)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                version: {type: string}
+                stage: {type: string, enum: [test, canary, full]}
+                rollout_percent: {type: integer, minimum: 1, maximum: 100}
+                target_selector: {$ref: '#/components/schemas/Selector'}
+      responses:
+        '201':
+          description: 已创建
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: {type: string}
+                  version: {type: string}
+                  total_agents: {type: integer}
+  /rules/deployments/{id}/rollback:
+    post:
+      tags: [rules]
+      summary: 回滚到 previous_version (新建 full 部署)
+      parameters: [{$ref: '#/components/parameters/id'}]
+      responses:
+        '201': {$ref: '#/components/responses/OK'}
+        '409': {$ref: '#/components/responses/Error'}
+  /allowlists:
+    get:
+      tags: [allowlists]
+      security: [{session: []}]
+      parameters:
+        - {name: status, in: query, schema: {type: string}}
+      responses:
+        '200':
+          description: 列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/AllowlistEntry'}}
+    post:
+      tags: [allowlists]
+      summary: 创建白名单 (require_approval 时为 pending)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AllowlistEntry'}
+      responses:
+        '201': {$ref: '#/components/responses/OK'}
+        '400': {$ref: '#/components/responses/Error'}
+  /allowlists/{id}/approve:
+    post:
+      tags: [allowlists]
+      summary: 审批 (禁止审批自己创建的条目)
+      parameters: [{$ref: '#/components/parameters/id'}]
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+        '403': {$ref: '#/components/responses/Error'}
+  /allowlists/{id}/reject:
+    post:
+      tags: [allowlists]
+      parameters: [{$ref: '#/components/parameters/id'}]
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+  /allowlists/{id}/disable:
+    post:
+      tags: [allowlists]
+      parameters: [{$ref: '#/components/parameters/id'}]
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+  /notifications:
+    get:
+      tags: [notifications]
+      security: [{session: []}]
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+    post:
+      tags: [notifications]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/NotificationChannel'}
+      responses:
+        '201': {$ref: '#/components/responses/OK'}
+  /notifications/{id}:
+    delete:
+      tags: [notifications]
+      parameters: [{$ref: '#/components/parameters/id'}]
+      responses:
+        '204': {description: 已删除}
+  /audit-logs:
+    get:
+      tags: [audit]
+      security: [{session: []}]
+      parameters:
+        - {$ref: '#/components/parameters/limit'}
+        - {$ref: '#/components/parameters/offset'}
+        - {name: action, in: query, schema: {type: string}}
+        - {name: resource_type, in: query, schema: {type: string}}
+        - {name: username, in: query, schema: {type: string}}
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+  /agent/register:
+    post:
+      tags: [agent-api]
+      security: []
+      summary: 使用安装令牌注册，签发客户端证书 (90 天)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [install_token, agent_key, csr, inventory]
+              properties:
+                install_token: {type: string}
+                agent_key: {type: string, minLength: 16, maxLength: 64}
+                csr: {type: string, description: PEM}
+                inventory: {$ref: '#/components/schemas/Inventory'}
+      responses:
+        '200':
+          description: 注册成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  agent_id: {type: string}
+                  certificate: {type: string}
+                  ca_certificate: {type: string}
+                  cert_expires_at: {type: string, format: date-time}
+        '401': {$ref: '#/components/responses/Error'}
+  /agent/heartbeat:
+    post:
+      tags: [agent-api]
+      security: [{mtls: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                inventory: {$ref: '#/components/schemas/Inventory'}
+                health: {$ref: '#/components/schemas/Health'}
+                agent_time: {type: string, format: date-time}
+      responses:
+        '200':
+          description: 状态
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: {type: string}
+                  detection_status: {type: string}
+                  server_time: {type: string, format: date-time}
+                  renew_certificate: {type: boolean}
+  /agent/renew:
+    post:
+      tags: [agent-api]
+      security: [{mtls: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [csr]
+              properties:
+                csr: {type: string}
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+  /agent/config:
+    get:
+      tags: [agent-api]
+      security: [{mtls: []}]
+      responses:
+        '200':
+          description: Agent 运行参数与规则签名公钥
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  heartbeat_interval_seconds: {type: integer}
+                  batch_size: {type: integer}
+                  flush_interval_seconds: {type: integer}
+                  rule_check_interval_seconds: {type: integer}
+                  signing_public_key: {type: string, contentEncoding: base64}
+  /agent/rules/manifest:
+    get:
+      tags: [agent-api]
+      security: [{mtls: []}]
+      responses:
+        '200':
+          description: 待应用的规则包 (无则 version 为 null)
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RuleOffer'}
+  /agent/rules/download/{version}:
+    get:
+      tags: [agent-api]
+      security: [{mtls: []}]
+      parameters:
+        - {name: version, in: path, required: true, schema: {type: string}}
+      responses:
+        '200':
+          description: tar.gz 规则包，SHA256 见 manifest
+          content:
+            application/gzip: {}
+        '404': {$ref: '#/components/responses/Error'}
+  /agent/status:
+    post:
+      tags: [agent-api]
+      security: [{mtls: []}]
+      summary: 回报规则部署结果
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [deployment_id, rule_version, status]
+              properties:
+                deployment_id: {type: string}
+                rule_version: {type: string}
+                status: {type: string, enum: [success, failed]}
+                error: {type: string}
+      responses:
+        '200': {$ref: '#/components/responses/OK'}
+  /agent/events/batch:
+    post:
+      tags: [agent-api]
+      security: [{mtls: []}]
+      summary: 批量上报事件 (1-500 条，按 event_id 幂等)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [events]
+              properties:
+                events:
+                  type: array
+                  minItems: 1
+                  maxItems: 500
+                  items: {$ref: '#/components/schemas/Event'}
+      responses:
+        '200':
+          description: 处理结果
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  accepted: {type: integer}
+                  duplicates: {type: integer}
+                  suppressed: {type: integer}
+                  rejected: {type: integer}
+        '400': {$ref: '#/components/responses/Error'}
+        '429': {$ref: '#/components/responses/Error'}
+  /agent/update/manifest:
+    get:
+      tags: [agent-api]
+      security: [{mtls: []}]
+      parameters:
+        - {name: arch, in: query, schema: {type: string, enum: [amd64, arm64]}}
+      responses:
+        '200': {$ref: '#/components/responses/OK'}

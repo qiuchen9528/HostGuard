@@ -1,0 +1,60 @@
+# HostGuard - 防护被破坏检测
+# falco >= 0.36; fields: proc.*, fd.name, evt.arg.flags, evt.rawres
+# OS: all systemd Linux
+# 误报: 运维人员正常升级/重启 Falco 或 Agent 时会触发，需结合变更窗口研判
+# tests: T-1, T-1N, T-2, T-3
+
+- list: hg_guard_writers
+  items: [hostguard-agent, falco, dpkg, apt, apt-get, rpm, yum, dnf, install]
+
+- macro: hg_guard_path
+  condition: (fd.name startswith /etc/hostguard/ or fd.name startswith /etc/falco/ or fd.name startswith /opt/hostguard/)
+
+- rule: HostGuard - Security Service Stopped Or Disabled
+  desc: 通过 systemctl/service 停止、禁用或屏蔽 Falco 或 HostGuard Agent
+  condition: >
+    evt.type in (execve, execveat) and
+    proc.name in (systemctl, service) and
+    (proc.args contains "stop" or proc.args contains "disable" or proc.args contains "mask" or proc.args contains "kill") and
+    (proc.args contains "falco" or proc.args contains "hostguard")
+  output: >
+    Security service stop/disable attempted (user=%user.name cmdline=%proc.cmdline parent=%proc.pname pid=%proc.pid ppid=%proc.ppid)
+  priority: CRITICAL
+  tags: [hostguard, hostguard.category=agent_health, mitre_defense_evasion, T1562.001]
+
+- rule: HostGuard - Security Process Killed
+  desc: 使用 kill/pkill/killall 终止 Falco 或 HostGuard Agent
+  condition: >
+    evt.type in (execve, execveat) and
+    proc.name in (kill, pkill, killall) and
+    (proc.args contains "falco" or proc.args contains "hostguard")
+  output: >
+    Kill of security process attempted (user=%user.name cmdline=%proc.cmdline parent=%proc.pname pid=%proc.pid ppid=%proc.ppid)
+  priority: CRITICAL
+  tags: [hostguard, hostguard.category=agent_health, mitre_defense_evasion, T1562.001]
+
+- rule: HostGuard - Protection Config Or Rules Tampered
+  desc: 非 Agent/包管理器进程写入、删除或重命名 HostGuard/Falco 配置、规则或二进制
+  condition: >
+    ((evt.type in (open, openat, openat2) and evt.is_open_write=true and evt.rawres>=0 and hg_guard_path) or
+     (evt.type in (unlink, unlinkat, rename, renameat, renameat2) and evt.rawres=0 and
+      (evt.arg.name startswith /etc/hostguard/ or evt.arg.name startswith /etc/falco/ or evt.arg.name startswith /opt/hostguard/ or
+       evt.arg.oldpath startswith /etc/hostguard/ or evt.arg.oldpath startswith /etc/falco/ or evt.arg.oldpath startswith /opt/hostguard/ or
+       evt.arg.path startswith /etc/hostguard/ or evt.arg.path startswith /etc/falco/ or evt.arg.path startswith /opt/hostguard/))) and
+    not proc.name in (hg_guard_writers) and not proc.pname in (hg_guard_writers)
+  output: >
+    Protection config/rules tampered (user=%user.name proc=%proc.name file=%fd.name evt=%evt.type cmdline=%proc.cmdline parent=%proc.pname pid=%proc.pid ppid=%proc.ppid)
+  priority: ERROR
+  tags: [hostguard, hostguard.category=agent_health, mitre_defense_evasion, T1562.001]
+
+- rule: HostGuard - Falco Event Log Truncated Or Deleted
+  desc: Falco 事件输出文件被截断或删除，可能是在清除检测痕迹
+  condition: >
+    ((evt.type in (open, openat, openat2) and evt.rawres>=0 and evt.arg.flags contains O_TRUNC and fd.name startswith /var/log/falco/) or
+     (evt.type in (unlink, unlinkat, truncate) and evt.rawres=0 and
+      (evt.arg.name startswith /var/log/falco/ or evt.arg.path startswith /var/log/falco/))) and
+    not proc.name in (falco, logrotate, hostguard-agent)
+  output: >
+    Falco event log truncated/deleted (user=%user.name proc=%proc.name file=%fd.name evt=%evt.type cmdline=%proc.cmdline parent=%proc.pname pid=%proc.pid ppid=%proc.ppid)
+  priority: CRITICAL
+  tags: [hostguard, hostguard.category=agent_health, mitre_defense_evasion, T1070]

@@ -1,0 +1,18 @@
+FROM golang:1.25.9-bookworm AS build
+ARG GOPROXY=https://goproxy.cn,direct
+ENV GOTOOLCHAIN=auto GOWORK=off CGO_ENABLED=0 GOPROXY=${GOPROXY}
+WORKDIR /src/backend
+COPY backend/go.mod backend/go.sum ./
+RUN go mod download
+COPY backend/ ./
+RUN go build -trimpath -ldflags='-s -w' -o /out/hostguard-api ./cmd/api && \
+    go build -trimpath -ldflags='-s -w' -o /out/hostguard-worker ./cmd/worker
+
+FROM alpine:3.20
+ARG ALPINE_MIRROR=mirrors.aliyun.com
+RUN sed -i "s/dl-cdn.alpinelinux.org/${ALPINE_MIRROR}/g" /etc/apk/repositories
+RUN apk add --no-cache ca-certificates wget && adduser -D -u 10001 hostguard && mkdir -p /var/lib/hostguard/ca && chown -R hostguard /var/lib/hostguard
+COPY --from=build /out/ /usr/local/bin/
+USER hostguard
+EXPOSE 8080 8443
+ENTRYPOINT ["/usr/local/bin/hostguard-api"]

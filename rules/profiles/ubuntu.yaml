@@ -1,0 +1,8 @@
+# HostGuard profile - Ubuntu 20.04/22.04/24.04 (Debian family)
+# falco: >=0.36, preferred driver modern_ebpf (kernel >= 5.8 with BTF), fallback kmod
+# Overrides list membership only; no new fields are used.
+
+- list: hg_pkg_mgmt
+  items: [unattended-upgr, apt-check, update-notifier, snapd, needrestart]
+  override:
+    items: append
